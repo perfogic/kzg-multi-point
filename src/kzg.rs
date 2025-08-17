@@ -1010,10 +1010,7 @@ impl Kzg {
     }
 
     /// Return the `KzgCommitment` corresponding to the `Blob`.
-    pub fn blob_to_kzg_commitment(
-        blob: &Blob,
-        s: &KzgSettings,
-    ) -> Result<KzgCommitment, Error> {
+    pub fn blob_to_kzg_commitment(blob: &Blob, s: &KzgSettings) -> Result<KzgCommitment, Error> {
         blob_to_kzg_commitment(blob, s)
     }
 
@@ -1053,12 +1050,7 @@ impl Kzg {
         proof_bytes: &KzgProof,
         s: &KzgSettings,
     ) -> Result<bool, Error> {
-        verify_blob_kzg_proof(
-            blob,
-            commitment_bytes,
-            proof_bytes,
-            s,
-        )
+        verify_blob_kzg_proof(blob, commitment_bytes, proof_bytes, s)
     }
 
     /// Given a list of blobs and blob KZG proofs, verify that they correspond to the
@@ -1069,11 +1061,243 @@ impl Kzg {
         proof_bytes: &[KzgProof],
         s: &KzgSettings,
     ) -> Result<bool, Error> {
-        verify_blob_kzg_proof_batch(
-            blobs,
-            commitment_bytes,
-            proof_bytes,
-            s,
-        )
+        verify_blob_kzg_proof_batch(blobs, commitment_bytes, proof_bytes, s)
     }
+
+    /// Compute a single KZG multiproof for multiple points `zs` on the same polynomial `blob`.
+    /// Returns the proof and the evaluations `ys = p(z_i)`.
+    ///
+    /// Limitations:
+    /// - `zs.len()` must be > 0 and <= 64 (due to trusted setup size in G2).
+    /// - None of the `z_i` may coincide with any root of unity in the evaluation domain
+    ///   (to avoid division-by-zero in evaluation-form division). If this occurs, an error is returned.
+    pub fn compute_multi_kzg_proof(
+        blob: &Blob,
+        zs: &[Bytes32],
+        s: &KzgSettings,
+    ) -> Result<(KzgProof, Vec<Bytes32>), Error> {
+        compute_multi_kzg_proof(blob, zs, s)
+    }
+
+    /// Verify a single KZG multiproof for multiple points `(z_i, y_i)` against commitment `C`.
+    /// See limitations in `compute_multi_kzg_proof` about `zs`.
+    pub fn verify_multi_kzg_proof(
+        commitment_bytes: &KzgCommitment,
+        zs: &[Bytes32],
+        ys: &[Bytes32],
+        proof_bytes: &KzgProof,
+        s: &KzgSettings,
+    ) -> Result<bool, Error> {
+        verify_multi_kzg_proof(commitment_bytes, zs, ys, proof_bytes, s)
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Multiproof (multi-point) helpers
+///////////////////////////////////////////////////////////////////////////////
+
+/// Build coefficients of Z(X) = ∏ (X - z_i) in coefficient form (lowest degree first).
+fn poly_from_roots_coeffs(zs: &[fr_t]) -> Result<Vec<fr_t>, Error> {
+    if zs.is_empty() {
+        return Err(Error::BadArgs(
+            "poly_from_roots_coeffs empty input".to_string(),
+        ));
+    }
+    let k = zs.len();
+    let mut coeffs: Vec<fr_t> = Vec::with_capacity(k + 1);
+    coeffs.push(FR_ONE); // start with 1
+                         // Multiply by (X - z) for each root
+    for zi in zs {
+        let d = coeffs.len(); // current degree + 1
+        let mut new_coeffs: Vec<fr_t> = (0..=d).map(|_| fr_t::default()).collect();
+        // new[0] = -zi * a0
+        unsafe {
+            let mut neg_zi = fr_t::default();
+            blst_fr_sub(&mut neg_zi, &FR_ZERO, zi);
+            blst_fr_mul(&mut new_coeffs[0], &neg_zi, &coeffs[0]);
+            // middle terms
+            for j in 1..d {
+                // new[j] = a_{j-1} - zi * a_j
+                let mut t = fr_t::default();
+                blst_fr_mul(&mut t, zi, &coeffs[j]);
+                blst_fr_sub(&mut new_coeffs[j], &coeffs[j - 1], &t);
+            }
+            // highest degree term
+            new_coeffs[d] = coeffs[d - 1];
+        }
+        coeffs = new_coeffs;
+    }
+    Ok(coeffs)
+}
+
+/// Compute I(ω_j) for each ω_j in the evaluation domain using barycentric formula:
+/// I(ω) = Z(ω) * Σ_i y_i / ((ω - z_i) Z'(z_i))
+fn interpolant_evals_on_domain(
+    zs: &[fr_t],
+    ys: &[fr_t],
+    s: &KzgSettings,
+) -> Result<(Vec<fr_t>, Vec<fr_t>), Error> {
+    let k = zs.len();
+    if k == 0 || k != ys.len() {
+        return Err(Error::BadArgs(
+            "interpolant_evals_on_domain bad input".to_string(),
+        ));
+    }
+
+    // Compute denom_i = Z'(z_i) = ∏_{m!=i} (z_i - z_m)
+    let mut denoms: Vec<fr_t> = (0..k).map(|_| fr_t::default()).collect();
+    for i in 0..k {
+        let mut acc = FR_ONE;
+        for m in 0..k {
+            if m == i {
+                continue;
+            }
+            unsafe {
+                let mut diff = fr_t::default();
+                blst_fr_sub(&mut diff, &zs[i], &zs[m]);
+                blst_fr_mul(&mut acc, &acc, &diff);
+            }
+        }
+        if fr_is_zero(&acc) {
+            return Err(Error::BadArgs(
+                "duplicate z detected in multiproof".to_string(),
+            ));
+        }
+        denoms[i] = acc;
+    }
+    let inv_denoms = fr_batch_inv(&denoms)?;
+
+    let n = FIELD_ELEMENTS_PER_BLOB;
+    let mut i_evals: Vec<fr_t> = (0..n).map(|_| fr_t::default()).collect();
+    let mut z_evals: Vec<fr_t> = (0..n).map(|_| fr_t::default()).collect();
+
+    // For each domain element ω_j, compute Z(ω_j) and I(ω_j)
+    for j in 0..n {
+        let w = &s.roots_of_unity[j];
+        // denom terms (w - z_i)
+        let mut diffs: Vec<fr_t> = (0..k).map(|_| fr_t::default()).collect();
+        let mut prod = FR_ONE;
+        for i in 0..k {
+            unsafe {
+                blst_fr_sub(&mut diffs[i], w, &zs[i]);
+                if fr_is_zero(&diffs[i]) {
+                    // z_i matches evaluation domain -> unsupported in this implementation
+                    return Err(Error::BadArgs(
+                        "z equals evaluation domain element (root of unity)".to_string(),
+                    ));
+                }
+                blst_fr_mul(&mut prod, &prod, &diffs[i]);
+            }
+        }
+        let inv_diffs = fr_batch_inv(&diffs)?;
+        // sum_i y_i * inv_denoms[i] * inv_diffs[i]
+        let mut sum = FR_ZERO;
+        for i in 0..k {
+            unsafe {
+                let mut t = fr_t::default();
+                blst_fr_mul(&mut t, &inv_denoms[i], &inv_diffs[i]);
+                blst_fr_mul(&mut t, &t, &ys[i]);
+                blst_fr_add(&mut sum, &sum, &t);
+            }
+        }
+        // I(w) = Z(w) * sum
+        unsafe {
+            blst_fr_mul(&mut i_evals[j], &prod, &sum);
+        }
+        z_evals[j] = prod;
+    }
+    Ok((i_evals, z_evals))
+}
+
+/// Compute a single KZG multiproof for multiple points on the same polynomial
+fn compute_multi_kzg_proof(
+    blob: &Blob,
+    zs_bytes: &[Bytes32],
+    s: &KzgSettings,
+) -> Result<(KzgProof, Vec<Bytes32>), Error> {
+    if zs_bytes.is_empty() {
+        return Err(Error::BadArgs(
+            "compute_multi_kzg_proof empty zs".to_string(),
+        ));
+    }
+    if zs_bytes.len() >= TRUSTED_SETUP_NUM_G2_POINTS as usize {
+        return Err(Error::BadArgs("too many points for multiproof".to_string()));
+    }
+
+    let poly = blob_to_polynomial(blob)?;
+    let k = zs_bytes.len();
+    let mut zs: Vec<fr_t> = Vec::with_capacity(k);
+    for z in zs_bytes {
+        zs.push(bytes_to_bls_field(z)?);
+    }
+
+    // Compute ys = p(z_i)
+    let mut ys: Vec<fr_t> = Vec::with_capacity(k);
+    let mut ys_bytes: Vec<Bytes32> = Vec::with_capacity(k);
+    for i in 0..k {
+        let y = evaluate_polynomial_in_evaluation_form(&poly, &zs[i], s)?;
+        ys.push(y);
+        ys_bytes.push(bytes_from_bls_field(&y));
+    }
+
+    // Compute I(ω_j) and Z(ω_j)
+    let (i_evals, z_evals) = interpolant_evals_on_domain(&zs, &ys, s)?;
+
+    // q.evals[j] = (P(ω_j) - I(ω_j)) / Z(ω_j)
+    let mut q = Polynomial::default();
+    for j in 0..FIELD_ELEMENTS_PER_BLOB {
+        let mut num = fr_t::default();
+        unsafe {
+            blst_fr_sub(&mut num, &poly.evals[j], &i_evals[j]);
+        }
+        q.evals[j] = fr_div(num, z_evals[j]);
+    }
+
+    let out_g1 = g1_lincomb_fast(&s.g1_values, q.evals.as_slice())?;
+    let proof = KzgProof(bytes_from_g1(&out_g1));
+    Ok((proof, ys_bytes))
+}
+
+/// Verify a single KZG multiproof for multiple points
+fn verify_multi_kzg_proof(
+    commitment_bytes: &KzgCommitment,
+    zs_bytes: &[Bytes32],
+    ys_bytes: &[Bytes32],
+    proof_bytes: &KzgProof,
+    s: &KzgSettings,
+) -> Result<bool, Error> {
+    let k = zs_bytes.len();
+    if k == 0 || k != ys_bytes.len() {
+        return Err(Error::BadArgs(
+            "verify_multi_kzg_proof bad input".to_string(),
+        ));
+    }
+    if k >= TRUSTED_SETUP_NUM_G2_POINTS as usize {
+        return Err(Error::BadArgs("too many points for multiproof".to_string()));
+    }
+
+    let commitment = bytes_to_kzg_commitment(&commitment_bytes.0)?;
+    let proof = bytes_to_kzg_proof(&proof_bytes.0)?;
+
+    // Convert zs, ys to fr
+    let mut zs: Vec<fr_t> = Vec::with_capacity(k);
+    let mut ys: Vec<fr_t> = Vec::with_capacity(k);
+    for i in 0..k {
+        zs.push(bytes_to_bls_field(&zs_bytes[i])?);
+        ys.push(bytes_to_bls_field(&ys_bytes[i])?);
+    }
+
+    // Compute I(ω_j)
+    let (i_evals, _) = interpolant_evals_on_domain(&zs, &ys, s)?;
+
+    // Compute [I(τ)] in G1 (Lagrange form)
+    let c_i = g1_lincomb_naive(&s.g1_values, &i_evals)?;
+
+    // Compute [Z(τ)] in G2 from coefficients
+    let z_coeffs = poly_from_roots_coeffs(&zs)?; // degree k
+    let z_g2 = g2_lincomb_naive(&s.g2_values[..z_coeffs.len()], &z_coeffs)?;
+
+    // Check e(proof, [Z(τ)]) == e(C - [I(τ)], [1])
+    let c_minus_i = g1_sub(&commitment, &c_i);
+    Ok(pairings_verify(&proof, &z_g2, &c_minus_i, &G2_GENERATOR))
 }

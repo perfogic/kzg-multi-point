@@ -27,6 +27,58 @@ mod tests {
     const VERIFY_BLOB_KZG_PROOF_TESTS: &str = "tests/verify_blob_kzg_proof/*/*/*";
     const VERIFY_BLOB_KZG_PROOF_BATCH_TESTS: &str = "tests/verify_blob_kzg_proof_batch/*/*/*";
 
+    fn bytes32_from_u64(n: u64) -> Bytes32 {
+        let mut b = [0u8; 32];
+        b[24..32].copy_from_slice(&n.to_be_bytes());
+        Bytes32::from_bytes(&b).unwrap()
+    }
+
+    fn make_nontrivial_blob() -> Blob {
+        // Create a deterministic nontrivial evaluation-form polynomial by
+        // setting the j-th evaluation to f(j) = j^3 + 7*j + 11 (mod Fr).
+        let mut blob_bytes = vec![0u8; BYTES_PER_BLOB];
+        for j in 0..FIELD_ELEMENTS_PER_BLOB {
+            let jj = j as u64;
+            let val = jj
+                .saturating_mul(jj)
+                .saturating_mul(jj)
+                .saturating_add(7 * jj)
+                .saturating_add(11);
+            let fe = bytes32_from_u64(val);
+            let start = j * BYTES_PER_FIELD_ELEMENT;
+            blob_bytes[start..start + BYTES_PER_FIELD_ELEMENT].copy_from_slice(&fe.bytes);
+        }
+        Blob::from_bytes(&blob_bytes).unwrap()
+    }
+
+    #[test]
+    fn test_multi_kzg_proof_sizes_and_verify() {
+        let s = Kzg::load_trusted_setup_file(TRUSTED_SETUP).unwrap();
+        let blob = make_nontrivial_blob();
+        let commitment = Kzg::blob_to_kzg_commitment(&blob, &s).unwrap();
+
+        let sizes = [1usize, 2, 5, 10];
+        let z_values: [u64; 10] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
+        for &k in &sizes {
+            let zs: Vec<Bytes32> = z_values[..k].iter().map(|&v| bytes32_from_u64(v)).collect();
+
+            // compute multiproof and get ys
+            let (proof, ys) = Kzg::compute_multi_kzg_proof(&blob, &zs, &s).unwrap();
+
+            // proof size must be constant 48 bytes regardless of k
+            assert_eq!(proof.0.bytes.len(), BYTES_PER_PROOF);
+
+            // verify should pass
+            assert!(Kzg::verify_multi_kzg_proof(&commitment, &zs, &ys, &proof, &s).unwrap());
+
+            // tamper one y and ensure verification fails
+            let mut ys_bad = ys.clone();
+            // flip last byte of first y to change value deterministically
+            ys_bad[0].bytes[31] ^= 1;
+            assert!(!Kzg::verify_multi_kzg_proof(&commitment, &zs, &ys_bad, &proof, &s).unwrap());
+        }
+    }
+
     #[test]
     fn test_blob_to_kzg_commitment() {
         let kzg_settings = Kzg::load_trusted_setup_file(TRUSTED_SETUP).unwrap();

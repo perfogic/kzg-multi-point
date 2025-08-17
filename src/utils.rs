@@ -341,6 +341,25 @@ pub(crate) fn g1_lincomb_naive(p: &[g1_t], coeffs: &[fr_t]) -> Result<g1_t, Erro
     Ok(res)
 }
 
+/// Calculate a linear combination of G2 group elements.
+///
+/// Calculates `[coeffs_0]p_0 + [coeffs_1]p_1 + ... + [coeffs_n]p_n`
+/// where `n` is `len - 1`.
+pub(crate) fn g2_lincomb_naive(p: &[g2_t], coeffs: &[fr_t]) -> Result<g2_t, Error> {
+    if p.len() != coeffs.len() {
+        return Err(Error::InternalError);
+    }
+    let len = p.len();
+
+    let mut tmp;
+    let mut res = g2_t::default();
+    for i in 0..len {
+        tmp = g2_mul(&p[i], &coeffs[i]);
+        unsafe { blst_p2_add_or_double(&mut res, &res, &tmp) }
+    }
+    Ok(res)
+}
+
 ///  Calculate a linear combination of G1 group elements.
 ///
 ///  Calculates `[coeffs_0]p_0 + [coeffs_1]p_1 + ... + [coeffs_n]p_n`
