@@ -31,7 +31,7 @@ pub struct KzgSettings {
     /** Powers of the primitive root of unity determined by
      * `SCALE2_ROOT_OF_UNITY` in bit-reversal permutation order,
      * length `max_width`. */
-    roots_of_unity: Vec<fr_t>,
+    pub roots_of_unity: Vec<fr_t>,
     /** G1 group elements from the trusted setup,
      * in Lagrange form bit-reversal permutation. */
     g1_values: Vec<g1_t>,
