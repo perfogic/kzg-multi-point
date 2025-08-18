@@ -1141,7 +1141,7 @@ fn interpolant_evals_on_domain(
     zs: &[fr_t],
     ys: &[fr_t],
     s: &KzgSettings,
-) -> Result<(Vec<fr_t>, Vec<fr_t>), Error> {
+) -> Result<(Vec<fr_t>, Vec<fr_t>, Vec<Option<(usize, fr_t)>>), Error> {
     let k = zs.len();
     if k == 0 || k != ys.len() {
         return Err(Error::BadArgs(
@@ -1175,43 +1175,144 @@ fn interpolant_evals_on_domain(
     let n = FIELD_ELEMENTS_PER_BLOB;
     let mut i_evals: Vec<fr_t> = (0..n).map(|_| fr_t::default()).collect();
     let mut z_evals: Vec<fr_t> = (0..n).map(|_| fr_t::default()).collect();
+    // For each domain index j, if there is a collision (z_i == ω_j), store (i, Z_others(ω_j))
+    let mut collisions: Vec<Option<(usize, fr_t)>> = (0..n).map(|_| None).collect();
 
     // For each domain element ω_j, compute Z(ω_j) and I(ω_j)
     for j in 0..n {
         let w = &s.roots_of_unity[j];
-        // denom terms (w - z_i)
-        let mut diffs: Vec<fr_t> = (0..k).map(|_| fr_t::default()).collect();
-        let mut prod = FR_ONE;
+        // Check collision with any z_i
+        let mut match_i: Option<usize> = None;
         for i in 0..k {
-            unsafe {
-                blst_fr_sub(&mut diffs[i], w, &zs[i]);
-                if fr_is_zero(&diffs[i]) {
-                    // z_i matches evaluation domain -> unsupported in this implementation
-                    return Err(Error::BadArgs(
-                        "z equals evaluation domain element (root of unity)".to_string(),
-                    ));
+            if fr_equal(w, &zs[i]) {
+                match_i = Some(i);
+                break;
+            }
+        }
+
+        if let Some(i_star) = match_i {
+            // Collision: I(ω) = y_i, Z(ω) = 0, and Z_others(ω) = ∏_{m!=i} (ω - z_m)
+            i_evals[j] = ys[i_star];
+            let mut r_others = FR_ONE;
+            for i in 0..k {
+                if i == i_star { continue; }
+                unsafe {
+                    let mut diff = fr_t::default();
+                    blst_fr_sub(&mut diff, w, &zs[i]);
+                    blst_fr_mul(&mut r_others, &r_others, &diff);
                 }
-                blst_fr_mul(&mut prod, &prod, &diffs[i]);
             }
-        }
-        let inv_diffs = fr_batch_inv(&diffs)?;
-        // sum_i y_i * inv_denoms[i] * inv_diffs[i]
-        let mut sum = FR_ZERO;
-        for i in 0..k {
-            unsafe {
-                let mut t = fr_t::default();
-                blst_fr_mul(&mut t, &inv_denoms[i], &inv_diffs[i]);
-                blst_fr_mul(&mut t, &t, &ys[i]);
-                blst_fr_add(&mut sum, &sum, &t);
+            z_evals[j] = FR_ZERO;
+            collisions[j] = Some((i_star, r_others));
+        } else {
+            // denom terms (w - z_i)
+            let mut diffs: Vec<fr_t> = (0..k).map(|_| fr_t::default()).collect();
+            let mut prod = FR_ONE;
+            for i in 0..k {
+                unsafe {
+                    blst_fr_sub(&mut diffs[i], w, &zs[i]);
+                    blst_fr_mul(&mut prod, &prod, &diffs[i]);
+                }
             }
+            let inv_diffs = fr_batch_inv(&diffs)?;
+            // sum_i y_i * inv_denoms[i] * inv_diffs[i]
+            let mut sum = FR_ZERO;
+            for i in 0..k {
+                unsafe {
+                    let mut t = fr_t::default();
+                    blst_fr_mul(&mut t, &inv_denoms[i], &inv_diffs[i]);
+                    blst_fr_mul(&mut t, &t, &ys[i]);
+                    blst_fr_add(&mut sum, &sum, &t);
+                }
+            }
+            // I(w) = Z(w) * sum
+            unsafe { blst_fr_mul(&mut i_evals[j], &prod, &sum); }
+            z_evals[j] = prod;
         }
-        // I(w) = Z(w) * sum
-        unsafe {
-            blst_fr_mul(&mut i_evals[j], &prod, &sum);
-        }
-        z_evals[j] = prod;
     }
-    Ok((i_evals, z_evals))
+    Ok((i_evals, z_evals, collisions))
+}
+
+/// Compute P'(ω_j) for polynomial P given in evaluation form over the roots-of-unity domain.
+fn derivative_on_domain_at_index(poly: &Polynomial, j: usize, s: &KzgSettings) -> fr_t {
+    let n = FIELD_ELEMENTS_PER_BLOB;
+    let wj = s.roots_of_unity[j];
+    let pj = poly.evals[j];
+    let mut diffs: Vec<fr_t> = Vec::with_capacity(n - 1);
+    let mut idx_map: Vec<usize> = Vec::with_capacity(n - 1);
+    for m in 0..n {
+        if m == j { continue; }
+        let mut d = fr_t::default();
+        unsafe { blst_fr_sub(&mut d, &wj, &s.roots_of_unity[m]); }
+        diffs.push(d);
+        idx_map.push(m);
+    }
+    let inv_diffs = fr_batch_inv(&diffs).expect("non-zero diffs");
+    let mut sum = FR_ZERO;
+    for (t, &m) in idx_map.iter().enumerate() {
+        let mut term = fr_t::default();
+        unsafe {
+            let mut diff_p = fr_t::default();
+            blst_fr_sub(&mut diff_p, &pj, &poly.evals[m]);
+            blst_fr_mul(&mut term, &diff_p, &inv_diffs[t]);
+            blst_fr_add(&mut sum, &sum, &term);
+        }
+    }
+    sum
+}
+
+/// Divide a polynomial (given by its evaluations over the domain) by (x - z).
+/// Returns the evaluation vector of the quotient over the same domain.
+fn divide_evals_by_linear(
+    evals: &[fr_t; FIELD_ELEMENTS_PER_BLOB],
+    z: &fr_t,
+    s: &KzgSettings,
+) -> Result<[fr_t; FIELD_ELEMENTS_PER_BLOB], Error> {
+    let mut poly = Polynomial::default();
+    poly.evals.copy_from_slice(evals);
+    let y_at_z = evaluate_polynomial_in_evaluation_form(&poly, z, s)?;
+
+    let mut q = Polynomial::default();
+    let mut inverses_in = [fr_t::default(); FIELD_ELEMENTS_PER_BLOB];
+    let mut m = 0usize;
+    for i in 0..FIELD_ELEMENTS_PER_BLOB {
+        if fr_equal(z, &s.roots_of_unity[i]) {
+            m = i + 1;
+            inverses_in[i] = FR_ONE;
+            continue;
+        }
+        unsafe {
+            blst_fr_sub(&mut q.evals[i], &poly.evals[i], &y_at_z);
+            blst_fr_sub(&mut inverses_in[i], &s.roots_of_unity[i], z);
+        }
+    }
+    let mut inverses = fr_batch_inv(&inverses_in)?;
+    for i in 0..FIELD_ELEMENTS_PER_BLOB {
+        unsafe { blst_fr_mul(&mut q.evals[i], &q.evals[i], &inverses[i]); }
+    }
+    if m != 0 {
+        let mut tmp = fr_t::default();
+        m -= 1;
+        q.evals[m] = FR_ZERO;
+        for i in 0..FIELD_ELEMENTS_PER_BLOB {
+            if i == m { continue; }
+            unsafe {
+                blst_fr_sub(&mut tmp, z, &s.roots_of_unity[i]);
+                blst_fr_mul(&mut inverses_in[i], &tmp, z);
+            }
+        }
+        inverses = fr_batch_inv(&inverses_in)?;
+        for i in 0..FIELD_ELEMENTS_PER_BLOB {
+            if i == m { continue; }
+            unsafe {
+                blst_fr_sub(&mut tmp, &poly.evals[i], &y_at_z);
+                blst_fr_mul(&mut tmp, &tmp, &s.roots_of_unity[i]);
+                blst_fr_mul(&mut tmp, &tmp, &inverses[i]);
+                blst_fr_add(&mut q.evals[m], &q.evals[m], &tmp);
+            }
+        }
+    }
+    Ok(*q.evals)
 }
 
 /// Compute a single KZG multiproof for multiple points on the same polynomial
@@ -1245,20 +1346,19 @@ fn compute_multi_kzg_proof(
         ys_bytes.push(bytes_from_bls_field(&y));
     }
 
-    // Compute I(ω_j) and Z(ω_j)
-    let (i_evals, z_evals) = interpolant_evals_on_domain(&zs, &ys, s)?;
-
-    // q.evals[j] = (P(ω_j) - I(ω_j)) / Z(ω_j)
-    let mut q = Polynomial::default();
+    // Compute I(ω_j) for all domain points
+    let (i_evals, _z_evals, _collisions) = interpolant_evals_on_domain(&zs, &ys, s)?;
+    // Build E = P - I in evaluation form
+    let mut e = Polynomial::default();
     for j in 0..FIELD_ELEMENTS_PER_BLOB {
-        let mut num = fr_t::default();
-        unsafe {
-            blst_fr_sub(&mut num, &poly.evals[j], &i_evals[j]);
-        }
-        q.evals[j] = fr_div(num, z_evals[j]);
+        unsafe { blst_fr_sub(&mut e.evals[j], &poly.evals[j], &i_evals[j]); }
     }
-
-    let out_g1 = g1_lincomb_fast(&s.g1_values, q.evals.as_slice())?;
+    // Sequentially divide E by (x - z_i) for all roots
+    for i in 0..k {
+        e.evals = Box::new(divide_evals_by_linear(&e.evals, &zs[i], s)?);
+    }
+    // Now e.evals holds W(ω_j)
+    let out_g1 = g1_lincomb_fast(&s.g1_values, e.evals.as_slice())?;
     let proof = KzgProof(bytes_from_g1(&out_g1));
     Ok((proof, ys_bytes))
 }
@@ -1293,7 +1393,7 @@ fn verify_multi_kzg_proof(
     }
 
     // Compute I(ω_j)
-    let (i_evals, _) = interpolant_evals_on_domain(&zs, &ys, s)?;
+    let (i_evals, _, _) = interpolant_evals_on_domain(&zs, &ys, s)?;
 
     // Compute [I(τ)] in G1 (Lagrange form)
     let c_i = g1_lincomb_naive(&s.g1_values, &i_evals)?;

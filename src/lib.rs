@@ -80,6 +80,48 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_kzg_proof_with_domain_points() {
+        let s = Kzg::load_trusted_setup_file(TRUSTED_SETUP).unwrap();
+        let blob = make_nontrivial_blob();
+        let commitment = Kzg::blob_to_kzg_commitment(&blob, &s).unwrap();
+
+        // Pick a few evaluation-domain points (roots of unity) and a couple arbitrary points
+        let rous = s.roots_of_unity();
+        let mut zs: Vec<Bytes32> = Vec::new();
+        // Avoid ω^0 = 1 to keep mix diverse; choose 3 domain points
+        zs.push(crate::utils::bytes_from_bls_field(&rous[5]));
+        zs.push(crate::utils::bytes_from_bls_field(&rous[123]));
+        zs.push(crate::utils::bytes_from_bls_field(&rous[2048]));
+        // Add two non-domain points
+        zs.push(bytes32_from_u64(2));
+        zs.push(bytes32_from_u64(3));
+
+        let (proof, ys) = Kzg::compute_multi_kzg_proof(&blob, &zs, &s).unwrap();
+        assert_eq!(proof.0.bytes.len(), BYTES_PER_PROOF);
+        assert!(Kzg::verify_multi_kzg_proof(&commitment, &zs, &ys, &proof, &s).unwrap());
+
+        let mut ys_bad = ys.clone();
+        ys_bad[1].bytes[31] ^= 1;
+        assert!(!Kzg::verify_multi_kzg_proof(&commitment, &zs, &ys_bad, &proof, &s).unwrap());
+    }
+
+    #[test]
+    fn test_multi_vs_single_at_domain_point() {
+        let s = Kzg::load_trusted_setup_file(TRUSTED_SETUP).unwrap();
+        let blob = make_nontrivial_blob();
+        let commitment = Kzg::blob_to_kzg_commitment(&blob, &s).unwrap();
+
+        // pick one domain point
+        let rou = s.roots_of_unity()[100];
+        let z = crate::utils::bytes_from_bls_field(&rou);
+
+        let (proof_single, _y) = Kzg::compute_kzg_proof(&blob, &z, &s).unwrap();
+        let (proof_multi, ys) = Kzg::compute_multi_kzg_proof(&blob, &[z], &s).unwrap();
+        assert_eq!(proof_single.0.bytes, proof_multi.0.bytes);
+        assert!(Kzg::verify_multi_kzg_proof(&commitment, &[z], &ys, &proof_multi, &s).unwrap());
+    }
+
+    #[test]
     fn test_blob_to_kzg_commitment() {
         let kzg_settings = Kzg::load_trusted_setup_file(TRUSTED_SETUP).unwrap();
         let test_files: Vec<PathBuf> = glob::glob(BLOB_TO_KZG_COMMITMENT_TESTS)
